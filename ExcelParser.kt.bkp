@@ -1,0 +1,124 @@
+package com.roster.app.data
+
+import android.content.Context
+import android.net.Uri
+import com.roster.app.model.RosterEntry
+import org.apache.poi.ss.usermodel.WorkbookFactory
+import java.io.InputStream
+
+class ExcelParser(private val context: Context) {
+    fun parseRoster(uri: Uri): List<RosterEntry> {
+        val entries = mutableListOf<RosterEntry>()
+        // Use generic Exception trap to prevent app crash
+        try {
+            val inputStream: InputStream? = context.contentResolver.openInputStream(uri)
+            inputStream?.use { stream ->
+                val workbook = WorkbookFactory.create(stream)
+                val sheet = workbook.getSheetAt(0)
+                
+                // 1. Parse Header Row (Row 0) for Dates
+                // Map of Column Index -> Date String (yyyy-MM-dd)
+                val dateColMap = mutableMapOf<Int, String>()
+                val headerRow = sheet.getRow(0)
+                
+                if (headerRow != null) {
+                    for (cell in headerRow) {
+                        val colIdx = cell.columnIndex
+                        // Skip first column as it's likely "Name" or empty
+                        if (colIdx == 0) continue
+                        
+                        try {
+                            val dateStr = if (cell.cellType == org.apache.poi.ss.usermodel.CellType.NUMERIC && org.apache.poi.ss.usermodel.DateUtil.isCellDateFormatted(cell)) {
+                                val date = cell.dateCellValue
+                                java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(date)
+                            } else {
+                                // Try parsing string date if necessary, or just use raw string
+                                cell.toString().trim()
+                            }
+                            
+                            if (dateStr.isNotEmpty()) {
+                                dateColMap[colIdx] = dateStr
+                            }
+                        } catch (e: Exception) {
+                            // Skip invalid date columns
+                        }
+                    }
+                }
+
+                // 2. Iterate Rows (Employees)
+                // Start from Row 1 (assuming Row 1 might be Day names like Mon/Tue, we might want to skip or strictly check)
+                // The user said Row 0 is Dates. Row 1 might be Day names. Column 0 is Names.
+                // We'll iterate strictly looking for Names in Col 0.
+                
+                for (i in 1..sheet.lastRowNum) {
+                    val row = sheet.getRow(i) ?: continue
+                    
+                    // Col 0 is Employee Name
+                    val nameCell = row.getCell(0)
+                    val name = nameCell?.toString()?.trim() ?: ""
+                    
+                    // Skip empty names or if name looks like a header (e.g. "Name", "Employee") and it's early rows
+                    if (name.isEmpty() || (i < 3 && (name.equals("Name", true) || name.equals("Day", true)))) continue
+
+                    // 3. Iterate Date Columns for this Employee
+                    for ((colIdx, date) in dateColMap) {
+                        val cell = row.getCell(colIdx) ?: continue
+                        val shiftRaw = cell.toString().trim()
+                        
+                        // Skip empty shifts
+                        if (shiftRaw.isBlank()) continue
+                        
+                        // 4. Infer Shift Details
+                        var sStart = "09:00"
+                        if (shiftRaw.contains("Day", true)) sStart = "10:00"
+                        else if (shiftRaw.contains("Night", true)) sStart = "22:00"
+                        else if (shiftRaw.contains("Morn", true)) sStart = "06:00"
+                        else if (shiftRaw.contains("Even", true)) sStart = "14:00"
+                        else if (shiftRaw.contains("Off", true) || shiftRaw.contains("Leave", true)) sStart = ""
+
+                        // 5. Extract Color
+                        var shiftColor = 0
+                        try {
+                            val style = cell.cellStyle
+                            val color = style.fillForegroundColorColor
+                            if (color is org.apache.poi.xssf.usermodel.XSSFColor) {
+                                // Extract ARGB or RGB
+                                val argb = color.argbHex
+                                if (argb != null) {
+                                    shiftColor = android.graphics.Color.parseColor("#$argb")
+                                } else {
+                                    // Try byte array if hex is null
+                                    val rgb = color.rgb
+                                    if (rgb != null && rgb.size == 3) {
+                                        // RGB to Color
+                                        shiftColor = android.graphics.Color.rgb(rgb[0].toInt() and 0xFF, rgb[1].toInt() and 0xFF, rgb[2].toInt() and 0xFF)
+                                    }
+                                }
+                            }
+                        } catch (ignored: Exception) {}
+
+                        // Create Entry
+                        val entry = RosterEntry(
+                            date = date,
+                            name = name,
+                            role = "Staff", // Default
+                            shift = shiftRaw,
+                            shiftStart = sStart,
+                            alarmOffset = 60,
+                            alarmEnabled = sStart.isNotEmpty(),
+                            commuteMode = "Driving",
+                            swapWith = null, // Matrix doesn't imply swap details easily
+                            updatedBy = "MatrixImport",
+                            timestamp = System.currentTimeMillis(),
+                            shiftColor = shiftColor
+                        )
+                        entries.add(entry)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        return entries
+    }
+}
